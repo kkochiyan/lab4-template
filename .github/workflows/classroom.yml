@@ -50,7 +50,7 @@ jobs:
     name: Autograding
     needs: build
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
-    runs-on: ubuntu-latest
+    runs-on: lab4-${{ github.run_id }}-${{ github.run_attempt }}
     timeout-minutes: 25
     concurrency:
       group: rsoi-lab4-cluster
@@ -65,14 +65,31 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '22'
-      - run: npm install --global newman@6.2.3
+      - name: Install checked Linux tools
+        run: |
+          tools="$RUNNER_TEMP/tools"
+          mkdir -p "$tools"
+          cd "$tools"
+          curl -fsSL --retry 3 -o kubectl https://dl.k8s.io/release/v1.35.1/bin/linux/amd64/kubectl
+          echo '36e2f4ac66259232341dd7866952d64a958846470f6a9a6a813b9117bd965207  kubectl' | sha256sum -c -
+          chmod +x kubectl
+          curl -fsSL --retry 3 -o helm.tgz https://get.helm.sh/helm-v4.3.2-linux-amd64.tar.gz
+          echo 'd1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983  helm.tgz' | sha256sum -c -
+          tar -xzf helm.tgz --strip-components=1 linux-amd64/helm
+          npm install --prefix "$tools" --ignore-scripts --no-audit --no-fund newman@6.2.3
+          echo "$tools" >> "$GITHUB_PATH"
+          echo "$tools/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Connect to Kubernetes
         env:
           KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
         run: |
           umask 077
           mkdir -p "$HOME/.kube"
-          printf '%s' "$KUBE_CONFIG" > "$HOME/.kube/config"
+          printf '%s' "$KUBE_CONFIG" | jq -e '
+            .clusters[0].cluster = {
+              "server": "https://kubernetes.default.svc",
+              "certificate-authority": "/var/run/lab4/ca.crt"
+            }' > "$HOME/.kube/config"
           kubectl -n "$NAMESPACE" get deployment
       - name: Deploy each service and wait for readiness
         run: |
@@ -89,12 +106,13 @@ jobs:
           curl -fsS --connect-timeout 5 --max-time 10 --retry 5 --retry-all-errors "http://$ip/manage/health"
           echo "BASE_URL=http://$ip" >> "$GITHUB_ENV"
       - name: Run Classroom tests (v2, loyalty, rsoi-lab4)
+        id: tests
         uses: education/autograding@v1
       - name: Restore Loyalty and remove credentials
         if: always()
         run: |
           trap 'rm -f "$HOME/.kube/config"' EXIT
-          if [[ -s "$HOME/.kube/config" ]]; then
+          if [[ -s "$HOME/.kube/config" && "${{ steps.tests.outcome }}" != "skipped" ]]; then
             kubectl -n "$NAMESPACE" scale deployment loyalty --replicas=1
             kubectl -n "$NAMESPACE" rollout status deployment/loyalty --timeout=120s
           fi
