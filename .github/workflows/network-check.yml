@@ -1,0 +1,47 @@
+name: Lab4 network check
+on:
+  push:
+    branches: [dev]
+    paths: ['.github/workflows/network-check.yml']
+permissions: {}
+jobs:
+  check:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    timeout-minutes: 4
+    steps:
+      - name: Check public endpoints without credentials
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import concurrent.futures, socket, ssl, time
+          def check(endpoint):
+              host, port = endpoint
+              stage = 'TCP'
+              start = time.monotonic()
+              try:
+                  with socket.create_connection(endpoint, timeout=7) as sock:
+                      if port == 80:
+                          stage = 'HTTP'
+                          sock.sendall(b'GET /manage/health HTTP/1.1\r\nHost: 89.169.149.28\r\nConnection: close\r\n\r\n')
+                          result = sock.recv(256).splitlines()[0].decode()
+                      else:
+                          stage = 'TLS'
+                          ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                          ctx.check_hostname = False
+                          ctx.verify_mode = ssl.CERT_NONE
+                          with ctx.wrap_socket(sock) as tls:
+                              result = tls.version()
+                  print('RESULT', port, result, round(time.monotonic()-start, 2))
+                  return True
+              except Exception as err:
+                  print('RESULT', port, stage, str(err))
+                  return False
+          with concurrent.futures.ThreadPoolExecutor(3) as pool:
+              outcomes = [list(pool.map(check, [('89.169.143.154',443), ('89.169.143.154',6443), ('89.169.149.28',80)])) for _ in range(3)]
+          if not any((a or b) and c for a,b,c in outcomes):
+              raise SystemExit(1)
+          PY
