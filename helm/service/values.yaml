@@ -1,0 +1,19 @@
+replicaCount: 1
+
+image:
+  repository: example/gateway-service
+  tag: "lab4"
+
+containerPort: 8080
+healthPath: /manage/health
+
+env: {}
+dbSecretName: ""
+
+migrations:
+  enabled: false
+  seed: false
+
+ingress:
+  enabled: false
+  className: traefik
