@@ -4,7 +4,6 @@ set -euo pipefail
 variant=${1:-${VARIANT:-v2}}
 deployment=${2:-${DEPLOYMENT_NAME:-loyalty}}
 namespace=${3:-${NAMESPACE:-rsoi-lab4}}
-: "${BASE_URL:?Set BASE_URL to the Gateway Ingress URL}"
 cd "$(dirname "$0")/.."
 kube() {
   local delay
@@ -14,6 +13,12 @@ kube() {
   done
   kubectl -n "$namespace" "$@"
 }
+# Classroom passes PATH and HOME, but drops custom workflow variables.
+if [[ -z "${BASE_URL:-}" ]]; then
+  ip=$(kube get ingress gateway -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+  : "${ip:?Gateway Ingress has no assigned IP}"
+  BASE_URL="http://$ip"
+fi
 work=$(mktemp -d)
 restore=0
 cleanup() {
