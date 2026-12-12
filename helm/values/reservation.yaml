@@ -1,0 +1,18 @@
+image:
+  repository: kkochiyan/rsoi-lab4
+  tag: reservation-v1
+  pullSecret: dockerhub-pull
+
+containerPort: 8070
+
+env:
+  DB_HOST: postgres
+  DB_PORT: "5432"
+  DB_NAME: reservations
+  DB_USER: reservation_app
+
+dbSecretName: reservation-db
+
+migrations:
+  enabled: true
+  seed: true

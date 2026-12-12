@@ -1,5 +1,7 @@
 # Лабораторная работа #4
 
+[Развёртывание и проверка варианта v2](DEPLOY.md)
+
 ![GitHub Classroom Workflow](../../workflows/GitHub%20Classroom%20Workflow/badge.svg?branch=master)
 
 ## Deploy to Cloud

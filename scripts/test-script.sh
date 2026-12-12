@@ -1,71 +1,55 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-set -e
-
-variant=${1:-${VARIANT}}
-deployment=${2:-${DEPLOYMENT_NAME}}
-namespace=${3:-${NAMESPACE}}
-
-[[ -z $namespace ]] && namespace="default"
-
-path=$(dirname "$0")
-
-timed() {
-  end=$(date +%s)
-  dt=$(($end - $1))
-  dd=$(($dt / 86400))
-  dt2=$(($dt - 86400 * $dd))
-  dh=$(($dt2 / 3600))
-  dt3=$(($dt2 - 3600 * $dh))
-  dm=$(($dt3 / 60))
-  ds=$(($dt3 - 60 * $dm))
-
-  LC_NUMERIC=C printf "\nTotal runtime: %02d min %02d seconds\n" "$dm" "$ds"
+variant=${1:-${VARIANT:-v2}}
+deployment=${2:-${DEPLOYMENT_NAME:-loyalty}}
+namespace=${3:-${NAMESPACE:-rsoi-lab4}}
+: "${BASE_URL:?Set BASE_URL to the Gateway Ingress URL}"
+cd "$(dirname "$0")/.."
+kube() {
+  local delay
+  for delay in 1 3 6; do
+    kubectl -n "$namespace" "$@" && return 0
+    sleep "$delay"
+  done
+  kubectl -n "$namespace" "$@"
 }
-
-success() {
-  newman run \
-    --delay-request=100 \
-    --folder=success \
-    --export-environment "$variant"/postman/environment.json \
-    --environment "$variant"/postman/environment.json \
-    "$variant"/postman/collection.json
+work=$(mktemp -d)
+restore=0
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  if (( restore )); then
+    kube scale deployment "$deployment" --replicas=1 &&
+      kube rollout status "deployment/$deployment" --timeout=120s || rc=1
+  fi
+  rm -f "$work/env.json"
+  rmdir "$work"
+  exit "$rc"
 }
-
-step() {
-  local step=$1
-  [[ $((step % 2)) -eq 0 ]] && replicas=1 || replicas=0
-
-  printf "=== Step %d: scale %s to %s ===\n" "$step" "$deployment" "$replicas"
-
-  kubectl scale deployment "$deployment" -n "$namespace" --replicas "$replicas" 
-
-  newman run \
-    --delay-request=100 \
-    --folder=step"$step" \
-    --export-environment "$variant"/postman/environment.json \
-    --environment "$variant"/postman/environment.json \
-    "$variant"/postman/collection.json
-
-  printf "=== Step %d completed ===\n" "$step"
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+cp "$variant/postman/environment.json" "$work/env.json"
+run_folder() {
+  newman run "$variant/postman/collection.json" --folder "$1" \
+    --delay-request 100 --timeout-request 15000 --environment "$work/env.json" \
+    --env-var "baseUrl=$BASE_URL" --export-environment "$work/env.json"
 }
-
-start=$(date +%s)
-trap 'timed $start' EXIT
-
-printf "=== Start test scenario ===\n"
-
-# success execute
-success
-
-# stop service
-step 1
-
-# start service
-step 2
-
-# stop service
-step 3
-
-# start service
-step 4
+[[ $(kube get deployment "$deployment" -o jsonpath='{.spec.replicas}') == 1 ]] || {
+  echo "Expected exactly one replica before failover tests" >&2
+  exit 1
+}
+kube rollout status "deployment/$deployment" --timeout=120s
+run_folder success
+for step in 1 2 3 4; do
+  if (( step % 2 )); then
+    restore=1
+    kube scale deployment "$deployment" --replicas=0
+    kube wait --for=delete pod -l "app.kubernetes.io/name=$deployment" --timeout=120s
+  else
+    kube scale deployment "$deployment" --replicas=1
+    kube rollout status "deployment/$deployment" --timeout=120s
+    restore=0
+  fi
+  run_folder "step$step"
+done

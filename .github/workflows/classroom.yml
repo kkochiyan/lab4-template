@@ -1,35 +1,100 @@
 name: GitHub Classroom Workflow
 on:
   push:
-    branches:
-      - master
+    branches: [master, dev]
   pull_request:
-    branches:
-      - master
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: kkochiyan/rsoi-lab4
+  NAMESPACE: rsoi-lab4
+
 jobs:
   build:
-    name: Autograding
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [gateway, payment, loyalty, reservation]
+    env:
+      SERVICE: ${{ matrix.service }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
+          persist-credentials: false
+      - name: Build and unit test
+        run: |
+          docker build --platform linux/amd64 -t "$IMAGE:$SERVICE-$GITHUB_SHA" "$SERVICE-service"
+          docker run --rm --network none -v "$PWD/$SERVICE-service/tests:/app/tests:ro" \
+            -e DB_HOST=localhost -e DB_PORT=5432 -e DB_NAME=test -e DB_USER=test -e DB_PASS=test \
+            -e PYTHONDONTWRITEBYTECODE=1 "$IMAGE:$SERVICE-$GITHUB_SHA" python -m unittest discover -s tests
+      - name: Validate Helm manifests
+        run: |
+          helm lint helm/postgres
+          helm lint helm/service -f "helm/values/$SERVICE.yaml"
+          helm template "$SERVICE" helm/service -f "helm/values/$SERVICE.yaml" --set-string "image.tag=$SERVICE-$GITHUB_SHA" >/dev/null
+      - name: Publish tested image
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login -u kkochiyan --password-stdin
+          docker push "$IMAGE:$SERVICE-$GITHUB_SHA"
 
-      - uses: docker/setup-buildx-action@v2
-
-      # TODO build and run unit tests
-
-      - name: Build images
-        timeout-minutes: 10
-        run: docker compose build --push
-
-      # TODO deploy to k8s with liveness and readyness probes
-
-      - name: Wait before services are ready
-        run: kubectl wait -n test -l app.kubernetes.io/name=gateway pod --for=condition=Ready --timeout 3m
-      
-      # TODO setup parameters in classroom/autograding.json
-      
-      - name: Autograding
+  deploy:
+    name: Autograding
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: rsoi-lab4-cluster
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - run: npm install --global newman@6.2.3
+      - name: Connect to Kubernetes
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+        run: |
+          umask 077
+          mkdir -p "$HOME/.kube"
+          printf '%s' "$KUBE_CONFIG" > "$HOME/.kube/config"
+          kubectl -n "$NAMESPACE" get deployment
+      - name: Deploy each service and wait for readiness
+        run: |
+          for service in payment loyalty reservation gateway; do
+            helm upgrade --install "$service" helm/service -n "$NAMESPACE" \
+              -f "helm/values/$service.yaml" --set-string "image.repository=$IMAGE" \
+              --set-string "image.tag=$service-$GITHUB_SHA" --wait --timeout 4m
+            kubectl -n "$NAMESPACE" rollout status "deployment/$service" --timeout=120s
+          done
+      - name: Check public Ingress
+        run: |
+          ip=$(kubectl -n "$NAMESPACE" get ingress gateway -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+          test -n "$ip"
+          curl -fsS --connect-timeout 5 --max-time 10 --retry 5 --retry-all-errors "http://$ip/manage/health"
+          echo "BASE_URL=http://$ip" >> "$GITHUB_ENV"
+      - name: Run Classroom tests (v2, loyalty, rsoi-lab4)
         uses: education/autograding@v1
-        continue-on-error: true
+      - name: Restore Loyalty and remove credentials
+        if: always()
+        run: |
+          trap 'rm -f "$HOME/.kube/config"' EXIT
+          if [[ -s "$HOME/.kube/config" ]]; then
+            kubectl -n "$NAMESPACE" scale deployment loyalty --replicas=1
+            kubectl -n "$NAMESPACE" rollout status deployment/loyalty --timeout=120s
+          fi
